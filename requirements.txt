@@ -1,6 +1,7 @@
 # --- FastAPI & Webサーバ ---
 fastapi==0.115.0
 uvicorn==0.30.1
+python-multipart==0.0.20
 
 # --- コンピュータビジョン / 数値演算 ---
 opencv-python==4.10.0.84
