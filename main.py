@@ -1,119 +1,158 @@
 import cv2
-from fastapi import FastAPI ,UploadFile, File
-import mediapipe as mp
-import matplotlib.pyplot as plt
 import numpy as np
-import os
+from fastapi import FastAPI, UploadFile, File, Response
+import mediapipe as mp
+import struct
 
 app = FastAPI()
 
-# --- MediaPipe初期化 ---
 mp_face_mesh = mp.solutions.face_mesh
 
-# --- 人の顔から点群を取得 ---
-def get_human_points(image_path):
-    image = cv2.imread(image_path)
+# 部位ID
+PART_IDS = {
+    "right_eye": 1,
+    "left_eye": 2,
+    "right_ear": 3,
+    "left_ear": 4,
+    "nose": 5,
+    "mouth": 6,
+}
+
+# 色ID
+COLOR_IDS = {
+    "red": 1,
+    "green": 2,
+    "blue": 3,
+    "yellow": 4,
+    "cyan": 5,
+    "magenta": 6,
+    "white": 7,
+    "black": 8
+}
+
+
+# === 主要色を判定 ===
+def classify_color(bgr):
+    b, g, r = bgr.astype(int)
+    if max(r, g, b) < 40:
+        return "black"
+    if min(r, g, b) > 200:
+        return "white"
+
+    if r > g and r > b:
+        if g > b:
+            return "yellow"
+        else:
+            return "magenta"
+    if g > r and g > b:
+        if r > b:
+            return "yellow"
+        else:
+            return "cyan"
+    if b > r and b > g:
+        if r > g:
+            return "magenta"
+        else:
+            return "blue"
+
+    return "red"
+
+
+# === 人の部位ごとにメッシュポイントを分類 ===
+FACE_PART_LANDMARKS = {
+    "right_eye":  [33, 133],
+    "left_eye":   [362, 263],
+    "nose":       [1, 4],
+    "mouth":      [13, 14],
+    "right_ear":  [234, 454],
+    "left_ear":   [54, 284]
+}
+
+
+def get_human_points(image_bytes):
+    nparr = np.frombuffer(image_bytes, np.uint8)
+    image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if image is None:
-        raise FileNotFoundError(f"画像が読み込めません: {image_path}")
+        return b""
+
+    h, w = image.shape[:2]
     image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-    with mp_face_mesh.FaceMesh(static_image_mode=True, max_num_faces=1) as face_mesh:
-        results = face_mesh.process(image_rgb)
+    with mp_face_mesh.FaceMesh(static_image_mode=True, max_num_faces=1) as fm:
+        results = fm.process(image_rgb)
 
     if not results.multi_face_landmarks:
-        print(f"[INFO] 顔が検出されませんでした: {os.path.basename(image_path)}")
-        return np.empty((0, 2))
+        return b""
 
-    face_landmarks = results.multi_face_landmarks[0]
-    points = np.array([[lm.x, lm.y] for lm in face_landmarks.landmark])
-    print(f"[INFO] 顔点群を取得 ({len(points)} 点)")
-    return points
+    lm = results.multi_face_landmarks[0].landmark
+    output_bytes = bytearray()
 
+    # 各部位ごとに処理
+    for part_name, indices in FACE_PART_LANDMARKS.items():
+        part_id = PART_IDS[part_name]
 
-# --- 物体や風景などの点群を取得 (AKAZE版) ---
-# ご提示いただいたAKAZEを使用する関数に置き換えました
-def get_object_points(image_path):
-    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
-    if image is None:
-        raise FileNotFoundError(f"画像が読み込めません: {image_path}")
+        for idx in indices:
+            p = lm[idx]
+            x = p.x
+            y = p.y
+            z = p.z
 
-    detector = cv2.AKAZE_create()  # ORB_create() の代わり
-    keypoints = detector.detect(image, None)
-    
-    if not keypoints:
-        print(f"[INFO] 特徴点が検出されませんでした: {image_path}")
-        plt.imshow(image, cmap='gray')
-        plt.title("No Keypoints Detected")
-        plt.show()
-        return np.empty((0, 2))
+            px = int(x * (w - 1))
+            py = int(y * (h - 1))
+            r, g, b = image_rgb[py, px] / 255.0
 
-    # 特徴点が検出された場合、キーポイントを描画して表示
-    img_with_kp = cv2.drawKeypoints(image, keypoints, None, color=(0,255,0), flags=0)
-    plt.imshow(img_with_kp)
-    plt.title("AKAZE Keypoints")
-    plt.show()
+            # バイナリ形式で詰める (x,y,z,r,g,b,ID)
+            output_bytes += struct.pack(
+                "ffffffI",
+                x, y, z, r, g, b, part_id
+            )
 
-    points = np.array([kp.pt for kp in keypoints])
-    # 座標を(0–1)に正規化
-    points = points / np.array([[image.shape[1], image.shape[0]]])
-    print(f"[INFO] 検出点数: {len(points)}")
-    return points
+    return bytes(output_bytes)
 
 
-# --- 点群を描画 ---
-def show_points(points, title="2D Points"):
-    if len(points) == 0:
-        print(f"[WARN] 点群が空です ({title})")
-        return
-    plt.scatter(points[:, 0], points[:, 1], s=5)
-    plt.gca().invert_yaxis() # Y軸を反転 (画像座標系準拠)
-    plt.title(title)
-    plt.show()
+# === 物体の特徴点 ===
+def get_object_points(image_bytes):
+    nparr = np.frombuffer(image_bytes, np.uint8)
+    color = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+    if color is None:
+        return b""
+
+    h, w = color.shape[:2]
+    gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    detector = cv2.AKAZE_create()
+    kps = detector.detect(gray, None)
+
+    output_bytes = bytearray()
+
+    for kp in kps:
+        x_px, y_px = kp.pt
+        x = x_px / (w - 1)
+        y = y_px / (h - 1)
+        z = 0.0
+
+        bgr = color[int(y_px), int(x_px)]
+        cname = classify_color(bgr)
+        cid = COLOR_IDS[cname]
+
+        r, g, b = (bgr[::-1] / 255.0)
+
+        output_bytes += struct.pack(
+            "ffffffI",
+            x, y, z, r, g, b, cid
+        )
+
+    return bytes(output_bytes)
 
 
-# --- メイン処理 ---
-def main():
-    # 入力画像
-    human_path = "human.jpg"   # 人物画像
-    object_path = "object.jpg" # 物体・風景画像 (フィギュアなど)
+# === エンドポイント ===
+@app.post("/pointcloud")
+async def pointcloud(file: UploadFile = File(...)):
+    image_bytes = await file.read()
 
-    print("=== 人の点群を取得 ===")
-    human_points = get_human_points(human_path)
+    human = get_human_points(image_bytes)
+    if len(human) > 0:
+        return Response(content=human, media_type="application/octet-stream")
 
-    print("\n=== 物体の点群を取得 (AKAZE) ===")
-    object_points = get_object_points(object_path)
-
-    # --- 結果の表示 ---
-    
-    # 1. 人間の顔（正規化された散布図）
-    if len(human_points) > 0:
-        show_points(human_points, "Human Face Landmarks (Normalized)")
-
-    # 2. 物体（正規化された散布図）
-    # (get_object_points内でキーポイント付き画像が既に表示されています)
-    if len(object_points) > 0:
-        show_points(object_points, "Object Feature Points (Normalized Scatter)")
-
-    # 3. 統合表示（正規化された散布図）
-    if len(human_points) > 0 or len(object_points) > 0:
-        print("\n[INFO] 統合プロットを表示します...")
-        plt.figure(figsize=(6,6))
-        if len(object_points) > 0:
-            plt.scatter(object_points[:, 0], object_points[:, 1], s=5, c='gray', label='Object (AKAZE)')
-        if len(human_points) > 0:
-            plt.scatter(human_points[:, 0], human_points[:, 1], s=5, c='red', label='Human (MediaPipe)')
-        
-        plt.gca().invert_yaxis()
-        plt.legend()
-        plt.title("Combined 2D Point Cloud (Human + Object)")
-        plt.xlabel("X (Normalized)")
-        plt.ylabel("Y (Normalized)")
-        plt.show()
-
-    # ファイルに保存
-    np.save("human_points.npy", human_points)
-    np.save("object_points.npy", object_points)
-    print("[INFO] 点群データを保存しました (human_points.npy / object_points.npy)")
-
-if __name__ == "__main__":
-    main()
+    obj = get_object_points(image_bytes)
+    return Response(content=obj, media_type="application/octet-stream")
